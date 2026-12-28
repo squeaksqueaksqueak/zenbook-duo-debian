@@ -16,7 +16,7 @@ step() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 
 step "Installing packages"
 sudo apt-get update
-sudo apt-get install -y brightnessctl iio-sensor-proxy usbutils python3
+sudo apt-get install -y brightnessctl iio-sensor-proxy usbutils python3 python3-gi
 
 if ! command -v gnome-monitor-config > /dev/null; then
   step "Building gnome-monitor-config (not packaged in Debian)"
@@ -34,6 +34,8 @@ step "Installing scripts in $BINDIR"
 mkdir -p "$BINDIR"
 install -m 755 "$REPO/bin/zenbook-duo-displays" "$BINDIR/"
 install -m 755 "$REPO/bin/zenbook-duo-keyboard" "$BINDIR/"
+[ -e "$BINDIR/zenbook-duo-brightness" ] || FIRST_BRIGHTNESS=1
+install -m 755 "$REPO/bin/zenbook-duo-brightness" "$BINDIR/"
 
 step "Installing udev rules"
 sudo install -m 644 "$REPO/udev/70-zenbook-duo-keyboard.rules" /etc/udev/rules.d/
@@ -53,17 +55,22 @@ sudo udevadm trigger --subsystem-match=power_supply
 
 step "Lowering Bluetooth LE latency (smooth touchpad when the keyboard is detached)"
 # BlueZ defaults to a 30-50 ms connection interval, which makes the Bluetooth
-# touchpad stutter. 6-9 units = 7.5-11.25 ms, like on Windows.
+# touchpad stutter. 9-12 units = 11.25-15 ms keeps it smooth; a peripheral latency
+# of 4 lets the keyboard skip events while idle, which saves its battery
+# (6-9 with latency 0, used before, drained it fast and made it warm).
 BTCONF=/etc/bluetooth/main.conf
-if [ -f "$BTCONF" ] && ! grep -q '^MaxConnectionInterval=' "$BTCONF"; then
-  sudo cp "$BTCONF" "$BTCONF.zenbook-duo.bak"
+if [ ! -f "$BTCONF" ]; then
+  echo "$BTCONF missing, skipping"
+elif ! grep -q '^MaxConnectionInterval=' "$BTCONF" \
+     || grep -qx 'MaxConnectionInterval=9' "$BTCONF"; then   # not set, or our old values
+  [ -f "$BTCONF.zenbook-duo.bak" ] || sudo cp "$BTCONF" "$BTCONF.zenbook-duo.bak"
   sudo sed -i \
-    -e 's/^#MinConnectionInterval=.*/MinConnectionInterval=6/' \
-    -e 's/^#MaxConnectionInterval=.*/MaxConnectionInterval=9/' \
-    -e 's/^#ConnectionLatency=.*/ConnectionLatency=0/' "$BTCONF"
+    -e 's/^#\?MinConnectionInterval=.*/MinConnectionInterval=9/' \
+    -e 's/^#\?MaxConnectionInterval=.*/MaxConnectionInterval=12/' \
+    -e 's/^#\?ConnectionLatency=.*/ConnectionLatency=4/' "$BTCONF"
   sudo systemctl restart bluetooth || true
 else
-  echo "Already configured (or $BTCONF missing), skipping"
+  echo "Already configured, skipping"
 fi
 
 step "Mapping touchscreens to their screens"
@@ -99,6 +106,15 @@ else
   esac
 fi
 
+step "Automatic brightness"
+# Replaces GNOME's one (see README). Left off if it was off in Settings.
+if [ "$(gsettings get org.gnome.settings-daemon.plugins.power ambient-enabled)" = true ]; then
+  "$BINDIR/zenbook-duo-brightness" on
+elif [ "${FIRST_BRIGHTNESS:-0}" = 1 ]; then
+  "$BINDIR/zenbook-duo-brightness" off
+  echo "It was off and stays off. To turn it on: zenbook-duo-brightness on"
+fi
+
 step "Enabling autostart"
 mkdir -p "$AUTOSTART"
 for f in "$REPO"/autostart/*.desktop; do
@@ -108,8 +124,10 @@ done
 step "Starting services"
 pkill -f "zenbook-duo-displays watch" 2>/dev/null || true
 pkill -f "zenbook-duo-keyboard watch" 2>/dev/null || true
+pkill -f "zenbook-duo-brightness watch" 2>/dev/null || true
 setsid "$BINDIR/zenbook-duo-displays" watch > /dev/null 2>&1 < /dev/null &
 setsid "$BINDIR/zenbook-duo-keyboard" watch > /dev/null 2>&1 < /dev/null &
+setsid "$BINDIR/zenbook-duo-brightness" watch > /dev/null 2>&1 < /dev/null &
 
 cat <<EOF
 

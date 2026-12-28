@@ -5,6 +5,7 @@ Usage:
     zenbook-duo-keyboard 0|1|2|3   set backlight level (0 = off)
     zenbook-duo-keyboard up|down   next / previous level
     zenbook-duo-keyboard           re-apply the last saved level
+    (the attached and the detached keyboard each keep their own level)
     zenbook-duo-keyboard watch     run forever (started at login): handles the special
                                    keys, shows the keyboard battery in the top bar, and on
                                    every attach/reconnect puts the keyboard in "special keys"
@@ -34,7 +35,10 @@ import subprocess
 import sys
 import time
 
+# Separate levels for the attached (USB) and detached (Bluetooth) keyboard: on battery
+# the backlight drains it fast and makes it warm, so it can be kept lower there.
 STATE = os.path.expanduser("~/.config/zenbook-duo-kbd-level")
+STATE_BT = os.path.expanduser("~/.config/zenbook-duo-kbd-level-bt")
 # USB keyboard, newer USB revision, Bluetooth keyboard
 IDS = ("00000B05:00001B2C", "00000B05:00001BB1", "00000B05:00001B2D")
 
@@ -85,16 +89,20 @@ def send_feature(payload):
     return sent, errors
 
 
+def state_file():
+    return STATE if usb_attached() else STATE_BT
+
+
 def load_level():
     try:
-        return max(0, min(3, int(open(STATE).read().strip())))
+        return max(0, min(3, int(open(state_file()).read().strip())))
     except (OSError, ValueError):
-        return 3
+        return 3 if usb_attached() else 1
 
 
 def set_level(level):
     os.makedirs(os.path.dirname(STATE), exist_ok=True)
-    with open(STATE, "w") as f:
+    with open(state_file(), "w") as f:
         f.write(str(level))
     return send_feature([REPORT_ID, 0xBA, 0xC5, 0xC4, level])
 
@@ -108,6 +116,17 @@ def usb_attached():
     return any("00000B05:00001B2C" in open(h + "/device/uevent").read()
                for h in glob.glob("/sys/class/hidraw/hidraw*")
                if os.path.exists(h + "/device/uevent"))
+
+
+def pressed_by_lid():
+    """True if the lid is closed on the attached keyboard: it presses keys by itself
+    (F9 and F11 seen: microphone muted, emoji window opened)."""
+    try:
+        closed = any("closed" in open(f).read()
+                     for f in glob.glob("/proc/acpi/button/lid/*/state"))
+    except OSError:
+        return False
+    return closed and usb_attached()
 
 
 class PowerEvents:
@@ -361,10 +380,14 @@ def watch():
                     call_extension("SetKeyboardBattery", data[2])
                     battery_shown = True
                 continue
+            if key and pressed_by_lid():
+                print(f"key {data[:4].hex(' ')} ignored: lid closed", flush=True)
+                continue
             if key in (KEY_SWAP, KEY_MICMUTE, KEY_EMOJI, KEY_MYASUS, KEY_SCREENPAD):
                 if now - last_key.get(key, 0) < 0.3:
                     continue
                 last_key[key] = now
+                print(f"key {data[:4].hex(' ')}", flush=True)
                 if key == KEY_SWAP:
                     call_extension("SwapScreens")
                 elif key == KEY_MICMUTE and vkeys is not None:

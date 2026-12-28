@@ -11,3 +11,8 @@ KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinpu
 # Let administrators (sudo group) change the battery charge limit without a password
 # (zenbook-duo-displays battery-home / battery-travel, re-applied at every login).
 SUBSYSTEM=="power_supply", KERNEL=="BAT0", RUN+="/bin/sh -c 'f=/sys%p/charge_control_end_threshold; [ -f $$f ] && chgrp sudo $$f && chmod g+w $$f'"
+
+# The closed lid presses keys on the attached keyboard and could wake the PC from
+# suspend: do not let the USB keyboard wake it (lid and power button still do).
+# Done on hidraw because the usbhid driver turns wakeup on after the USB "add" event.
+ACTION!="remove", SUBSYSTEM=="hidraw", KERNELS=="0003:0B05:1B2C.*", RUN+="/bin/sh -c 'f=/sys%p/../../../../power/wakeup; [ -f $$f ] && echo disabled > $$f'"

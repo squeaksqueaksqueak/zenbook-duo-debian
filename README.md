@@ -16,13 +16,16 @@ Scripts and config to make the **ASUS Zenbook Duo 2024 (UX8406MA)** work properl
 | Keyboard backlight never turns on | Backlight works, over **USB and Bluetooth** |
 | F4 (backlight), F5/F6 (brightness) do nothing | F4 cycles backlight off → 1 → 2 → 3, F5/F6 change screen brightness, both with the GNOME on-screen bar |
 | Keyboard stops responding after many attach/detach cycles (with `asusctl`) | Workaround for an `asusd` hidraw leak |
-| Touchpad stutters when the keyboard is on Bluetooth | Shorter Bluetooth LE connection interval (7.5–11 ms) |
+| Touchpad stutters when the keyboard is on Bluetooth | Shorter Bluetooth LE connection interval (11–15 ms, idle keyboard may skip events to save battery) |
 | F8–F12 and the key next to F12 do nothing | They do what their icon shows (see the table below) |
 | No way to see the keyboard battery | Keyboard battery in the top bar (red at 15% or less) |
 | Charge limit needs `sudo` and is lost on reboot | Set without password, re-applied at every login |
 | Caps Lock / Num Lock LEDs never turn on | The keyboard gets the ASUS init it needs to accept the LED report |
 | Keyboard backlight stays on under the closed lid / during suspend | Switched off when the lid closes (keyboard attached) or the PC suspends, restored on open/resume |
-| Automatic brightness stops working after suspend | The light sensor is kept awake, so GNOME can always read it |
+| Automatic brightness is nearly 0% in the evening and 100% in a normal room, and can stop after suspend | Replaced by a gradual curve that remembers your correction (F5/F6 or the slider) |
+| One keyboard backlight level for everything | Separate level for attached and detached (detached starts at 1, to save its battery) |
+| The closed lid presses F9/F11 on the keyboard (microphone muted, emoji window opens) | Special keys are ignored while the lid is closed on the attached keyboard |
+| PC wakes up by itself from suspend (keys pressed by the closed lid) | The attached keyboard can no longer wake it; opening the lid or the power button do |
 | Night Light does nothing on any screen | Optional fix: the top panel gets its own EDID serial number (see below) |
 
 The keyboard is put in "special keys" mode like on Windows: F1–F12 do their special
@@ -56,7 +59,8 @@ It installs:
 
 - `~/.local/bin/zenbook-duo-displays`: screen layout and bottom-screen brightness
 - `~/.local/bin/zenbook-duo-keyboard`: keyboard backlight and special keys
-- autostart entries in `~/.config/autostart/` (both start at login)
+- `~/.local/bin/zenbook-duo-brightness`: automatic brightness (GNOME's own is switched off)
+- autostart entries in `~/.config/autostart/` (all start at login)
 - udev rules in `/etc/udev/rules.d/`
 - touchscreen mapping in GNOME settings
 - a small GNOME extension (`zenbook-duo-osd`): on-screen bar for the keyboard backlight,
@@ -65,8 +69,8 @@ It installs:
 - udev permissions for the logged-in user on the keyboard (`hidraw`) and `/dev/uinput`, and for
   the `sudo` group on the battery charge limit
 - shorter Bluetooth LE connection interval in `/etc/bluetooth/main.conf` (backup in
-  `main.conf.zenbook-duo.bak`); uses a bit more keyboard battery on Bluetooth
-- packages: `brightnessctl`, `iio-sensor-proxy`, `usbutils`, and
+  `main.conf.zenbook-duo.bak`); uses a bit more keyboard battery on Bluetooth than the default
+- packages: `brightnessctl`, `iio-sensor-proxy`, `usbutils`, `python3-gi`, and
   [`gnome-monitor-config`](https://github.com/jadahl/gnome-monitor-config) built from source if missing
 
 To remove it: `./uninstall.sh`.
@@ -112,9 +116,12 @@ zenbook-duo-displays battery-travel # charge limit 100%
   apart. They are mapped with the 4-element form `[vendor, product, serial, connector]`:
   `04f3:425b` (ELAN9008) → `eDP-1`, `04f3:425a` (ELAN9009) → `eDP-2`. The values are read
   from GNOME at every login (`zenbook-duo-displays map-touch`).
-- **Automatic brightness**: after a resume from suspend, GNOME's request for the light sensor
-  can time out (25 s) while the sensor wakes up, and GNOME never retries until the next login.
-  `zenbook-duo-displays` keeps a `monitor-sensor --light` running so the sensor stays awake.
+- **Automatic brightness**: GNOME 48 makes the brightness proportional to the light, with no
+  minimum. `zenbook-duo-brightness` uses a logarithmic curve instead (20% in the dark, 40% at
+  30 lux, 65% at 300, 100% at 5000: `CURVE` in the script). Changing the brightness by hand moves
+  the whole curve. The switch in Settings is off because it controls GNOME's version: turning it
+  on pauses this one. Commands: `on`, `off` (no automatic brightness), `gnome` (GNOME's version),
+  `reset` (forget the correction), `status`.
 - **Keyboard**: on kernel 6.12 the keyboard is handled by `hid-generic`, which ignores ASUS
   vendor reports, so no `kbd_backlight` LED exists. `zenbook-duo-keyboard` talks to it through
   `/dev/hidraw*` using the same feature reports as the kernel's `hid-asus` driver
@@ -151,7 +158,8 @@ way: swap `04f3:425b` and `04f3:425a` in `map_touch()` in `bin/zenbook-duo-displ
 `drm.edid_firmware=eDP-1:edid/zenbook-duo-edp1.bin` from the `linux` line and press F10. Once
 logged in, run `./night-light-fix.sh --remove`.
 
-**Automatic brightness stopped working**: `pkill -KILL -x gsd-power` (GNOME restarts it at once).
+**Automatic brightness too bright or too dark**: adjust it with F5/F6, or start over with
+`zenbook-duo-brightness reset`. `zenbook-duo-brightness status` shows what the sensor reads.
 
 **Keyboard backlight: "Permission denied"**: the udev rule must be named `70-…` (before
 `73-seat-late.rules`), then detach and re-attach the keyboard.
@@ -192,7 +200,9 @@ Script e configurazioni per far funzionare bene l'**ASUS Zenbook Duo 2024 (UX840
 - trackpad fluido anche con la tastiera in Bluetooth;
 - LED del Bloc Maiusc funzionante;
 - retroilluminazione della tastiera spenta con il coperchio chiuso e durante la sospensione;
-- luminosità automatica che continua a funzionare dopo la sospensione;
+- luminosità automatica con una curva graduale al posto di quella di GNOME, che ricorda le tue
+  regolazioni;
+- livello di retroilluminazione della tastiera separato tra agganciata e staccata;
 - luce notturna funzionante (facoltativo, `./night-light-fix.sh`): i due schermi hanno lo stesso
   EDID, anche il numero di serie, e GNOME non riesce a gestirne i colori. Lo script fa caricare
   all'avvio una copia dell'EDID dello schermo alto con solo il numero di serie cambiato. Se dopo

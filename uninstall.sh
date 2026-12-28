@@ -6,11 +6,21 @@ BINDIR="$HOME/.local/bin"
 
 pkill -f "zenbook-duo-displays watch"
 pkill -f "zenbook-duo-keyboard watch"
+pkill -f "zenbook-duo-brightness watch"
 
-rm -f "$BINDIR/zenbook-duo-displays" "$BINDIR/zenbook-duo-keyboard"
+# give automatic brightness back to GNOME, unless it was turned off
+if [ -x "$BINDIR/zenbook-duo-brightness" ] && [ ! -e "$HOME/.config/zenbook-duo-brightness-off" ]; then
+  "$BINDIR/zenbook-duo-brightness" gnome
+fi
+
+rm -f "$BINDIR/zenbook-duo-displays" "$BINDIR/zenbook-duo-keyboard" \
+      "$BINDIR/zenbook-duo-brightness"
 rm -f "$HOME/.config/autostart/zenbook-duo-displays.desktop" \
-      "$HOME/.config/autostart/zenbook-duo-keyboard.desktop"
-rm -f "$HOME/.config/zenbook-duo-kbd-level" "$HOME/.config/zenbook-duo-charge-limit"
+      "$HOME/.config/autostart/zenbook-duo-keyboard.desktop" \
+      "$HOME/.config/autostart/zenbook-duo-brightness.desktop"
+rm -f "$HOME/.config/zenbook-duo-kbd-level" "$HOME/.config/zenbook-duo-kbd-level-bt" \
+      "$HOME/.config/zenbook-duo-charge-limit" \
+      "$HOME/.config/zenbook-duo-brightness-offset" "$HOME/.config/zenbook-duo-brightness-off"
 rm -f "${XDG_RUNTIME_DIR:-/tmp}/zenbook-duo-bottom-off"
 
 gnome-extensions disable zenbook-duo-osd@zenbook-duo-debian 2>/dev/null
