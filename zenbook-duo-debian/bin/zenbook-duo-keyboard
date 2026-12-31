@@ -1,0 +1,425 @@
+#!/usr/bin/env python3
+"""ASUS Zenbook Duo (UX8406) keyboard: backlight and special keys, USB and Bluetooth.
+
+Usage:
+    zenbook-duo-keyboard 0|1|2|3   set backlight level (0 = off)
+    zenbook-duo-keyboard up|down   next / previous level
+    zenbook-duo-keyboard           re-apply the last saved level
+    zenbook-duo-keyboard watch     run forever (started at login): handles the special
+                                   keys, shows the keyboard battery in the top bar, and on
+                                   every attach/reconnect puts the keyboard in "special keys"
+                                   mode and restores the last backlight level.
+
+Special keys (F1-F3 and F7 send standard keys that GNOME handles by itself):
+    F4   keyboard backlight off -> 1 -> 2 -> 3   (on-screen bar via the GNOME extension)
+    F5/F6  screen brightness                      (GNOME on-screen bar)
+    F8   swap the windows of the top and bottom screens (GNOME extension)
+    F9   microphone mute                          (GNOME on-screen icon)
+    F11  emoji picker (GNOME Characters)
+    F12  GNOME Settings (MyASUS key)
+    key between F12 and PrtSc: bottom screen on/off (when the keyboard is detached)
+
+The keyboard is driven by hid-generic on Linux 6.12, which ignores the ASUS vendor
+reports. This talks to it through /dev/hidraw* with the same feature reports the
+kernel's hid-asus driver uses:
+    backlight:   5A BA C5 C4 <level>
+    Fn-lock off: 5A D0 4E 00   (F1-F12 send their special functions, Fn+Fx the F keys)
+"""
+import fcntl
+import glob
+import os
+import select
+import struct
+import subprocess
+import sys
+import time
+
+STATE = os.path.expanduser("~/.config/zenbook-duo-kbd-level")
+# USB keyboard, newer USB revision, Bluetooth keyboard
+IDS = ("00000B05:00001B2C", "00000B05:00001BB1", "00000B05:00001B2D")
+
+REPORT_ID = 0x5A
+KEY_BACKLIGHT = 0xC7     # F4
+KEY_BRIGHT_DOWN = 0x10   # F5
+KEY_BRIGHT_UP = 0x20     # F6
+KEY_SWAP = 0x9C          # F8
+KEY_MICMUTE = 0x7C       # F9
+KEY_EMOJI = 0x7E         # F11
+KEY_MYASUS = 0x86        # F12
+KEY_SCREENPAD = 0x6A     # key between F12 and PrtSc
+BATTERY = 0x3D           # 5A 3D <percent>: keyboard battery, sent every ~30 s
+# read by zenbook-duo-displays: if present, the bottom screen stays off
+BOTTOM_OFF_FLAG = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "zenbook-duo-bottom-off")
+BRIGHTNESS_STEP = "5%"
+TOP_BACKLIGHT = "intel_backlight"
+
+
+def hidiocsfeature(length):
+    # _IOC(_IOC_WRITE | _IOC_READ, 'H', 0x06, length)
+    return (3 << 30) | (length << 16) | (ord("H") << 8) | 0x06
+
+
+def devices():
+    for h in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
+        try:
+            uevent = open(h + "/device/uevent").read()
+        except OSError:
+            continue
+        if any(i in uevent for i in IDS):
+            yield "/dev/" + os.path.basename(h)
+
+
+def send_feature(payload):
+    """Send a 16-byte feature report to every keyboard interface; return errors."""
+    buf = bytearray(16)
+    buf[: len(payload)] = bytes(payload)
+    sent, errors = False, []
+    for dev in devices():
+        try:
+            with open(dev, "rb+", buffering=0) as f:
+                fcntl.ioctl(f, hidiocsfeature(len(buf)), bytes(buf))
+            sent = True
+        except OSError as e:
+            # Some interfaces reject the report (EPIPE): that is expected.
+            errors.append(f"{dev}: {e.strerror}")
+    return sent, errors
+
+
+def load_level():
+    try:
+        return max(0, min(3, int(open(STATE).read().strip())))
+    except (OSError, ValueError):
+        return 3
+
+
+def set_level(level):
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    with open(STATE, "w") as f:
+        f.write(str(level))
+    return send_feature([REPORT_ID, 0xBA, 0xC5, 0xC4, level])
+
+
+def send_level(level):
+    """Set the backlight without saving it (used while the lid is closed / asleep)."""
+    return send_feature([REPORT_ID, 0xBA, 0xC5, 0xC4, level])
+
+
+def usb_attached():
+    return any("00000B05:00001B2C" in open(h + "/device/uevent").read()
+               for h in glob.glob("/sys/class/hidraw/hidraw*")
+               if os.path.exists(h + "/device/uevent"))
+
+
+class PowerEvents:
+    """Lid and suspend events from the system bus, read through `gdbus monitor`.
+
+    Nothing switches the backlight off when the lid closes or the PC suspends, so it
+    stayed on under the closed lid. Lid closed (keyboard attached) or asleep -> off,
+    then back to the saved level. A detached keyboard keeps its light with the lid
+    closed, since it may be in use with an external monitor.
+    """
+
+    def __init__(self):
+        self.lid_closed = False
+        self.asleep = False
+        self.procs = []
+        for dest, path in (("org.freedesktop.login1", "/org/freedesktop/login1"),
+                           ("org.freedesktop.UPower", "/org/freedesktop/UPower")):
+            try:
+                self.procs.append(subprocess.Popen(
+                    ["gdbus", "monitor", "--system", "--dest", dest, "--object-path", path],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL))
+            except OSError:
+                pass
+        self.buf = {}
+
+    def fds(self):
+        return [p.stdout.fileno() for p in self.procs if p.poll() is None]
+
+    def read(self, fd):
+        """Handle the new lines on fd; return True if the backlight should change."""
+        try:
+            data = os.read(fd, 4096)
+        except OSError:
+            data = b""
+        if not data:  # gdbus exited
+            self.procs = [p for p in self.procs if p.stdout.fileno() != fd]
+            return False
+        lines = (self.buf.pop(fd, b"") + data).split(b"\n")
+        self.buf[fd] = lines.pop()  # incomplete last line
+        changed = False
+        for line in lines:
+            if b"PrepareForSleep" in line:
+                self.asleep, changed = b"true" in line, True
+            elif b"'LidIsClosed': <true>" in line:
+                self.lid_closed, changed = True, True
+            elif b"'LidIsClosed': <false>" in line:
+                self.lid_closed, changed = False, True
+        return changed
+
+    def level(self):
+        if self.asleep or (self.lid_closed and usb_attached()):
+            return 0
+        return load_level()
+
+
+def handshake():
+    """ASUS init (as hid-asus does). Without it the keyboard rejects the standard
+    LED output report, so the Caps Lock / Num Lock LEDs never turn on."""
+    send_feature([REPORT_ID, *b"ASUS Tech.Inc."])
+
+
+def sync_leds():
+    """Send the current Num/Caps/Scroll Lock state to the keyboard.
+
+    The kernel only sends it when the state changes, and the keyboard dropped it
+    before the handshake, so it has to be re-sent once after attaching.
+    """
+    for h in glob.glob("/sys/class/hidraw/hidraw*"):
+        try:
+            if not any(i in open(h + "/device/uevent").read() for i in IDS):
+                continue
+            desc = open(h + "/device/report_descriptor", "rb").read()
+        except OSError:
+            continue
+        if b"\x05\x08" not in desc:  # Usage Page (LEDs): the boot keyboard interface
+            continue
+        bits = 0
+        for inp in glob.glob(h + "/device/input/input*"):
+            for bit, name in ((1, "numlock"), (2, "capslock"), (4, "scrolllock")):
+                try:
+                    led = f"/sys/class/leds/{os.path.basename(inp)}::{name}/brightness"
+                    if open(led).read().strip() != "0":
+                        bits |= bit
+                except OSError:
+                    pass
+        # the USB interface has no report ID (0 = none); over Bluetooth the descriptor
+        # declares one, so look for "85 xx" right before the LED usage page
+        i = desc.find(b"\x05\x08")
+        j = desc.rfind(b"\x85", 0, i)
+        rid = desc[j + 1] if j >= 0 else 0
+        try:
+            fd = os.open("/dev/" + os.path.basename(h), os.O_WRONLY)
+            try:
+                os.write(fd, bytes([rid, bits]))
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+
+
+def media_keys_mode():
+    send_feature([REPORT_ID, 0xD0, 0x4E, 0x00])
+
+
+def call_extension(method, *args):
+    """Call the zenbook-duo-osd GNOME extension (does nothing if it is not installed)."""
+    try:
+        subprocess.Popen(
+            ["gdbus", "call", "--session", "--timeout", "1",
+             "--dest", "org.zenbookduo.Osd", "--object-path", "/org/zenbookduo/Osd",
+             "--method", f"org.zenbookduo.Osd.{method}", *map(str, args)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        pass
+
+
+def launch(*cmd):
+    try:
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except OSError:
+        pass
+
+
+def toggle_bottom_screen():
+    if os.path.exists(BOTTOM_OFF_FLAG):
+        os.remove(BOTTOM_OFF_FLAG)
+    else:
+        open(BOTTOM_OFF_FLAG, "w").close()
+
+
+class VirtualKeys:
+    """Tiny /dev/uinput keyboard that presses standard keys GNOME already handles
+    (brightness, microphone mute).
+
+    GNOME then changes the brightness itself and shows its on-screen bar,
+    exactly as with a normal brightness key. Needs write access to
+    /dev/uinput (udev rule 70-zenbook-duo-keyboard.rules).
+    """
+
+    EV_SYN, EV_KEY = 0x00, 0x01
+    KEY_BRIGHTNESSDOWN, KEY_BRIGHTNESSUP, KEY_MICMUTE = 224, 225, 248
+    UI_SET_EVBIT = 0x40045564
+    UI_SET_KEYBIT = 0x40045565
+    UI_DEV_SETUP = 0x405C5503
+    UI_DEV_CREATE = 0x5501
+
+    def __init__(self):
+        self.fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+        fcntl.ioctl(self.fd, self.UI_SET_EVBIT, self.EV_KEY)
+        for key in (self.KEY_BRIGHTNESSDOWN, self.KEY_BRIGHTNESSUP, self.KEY_MICMUTE):
+            fcntl.ioctl(self.fd, self.UI_SET_KEYBIT, key)
+        # struct uinput_setup: input_id (bustype, vendor, product, version), name[80], ff_effects_max
+        setup = struct.pack("HHHH80sI", 0x06, 0x0B05, 0x1B2C, 1,
+                            b"Zenbook Duo virtual keys", 0)
+        fcntl.ioctl(self.fd, self.UI_DEV_SETUP, setup)
+        fcntl.ioctl(self.fd, self.UI_DEV_CREATE)
+
+    def _emit(self, etype, code, value):
+        os.write(self.fd, struct.pack("llHHi", 0, 0, etype, code, value))
+
+    def press(self, key):
+        self._emit(self.EV_KEY, key, 1)
+        self._emit(self.EV_SYN, 0, 0)
+        self._emit(self.EV_KEY, key, 0)
+        self._emit(self.EV_SYN, 0, 0)
+
+
+def screen_brightness(up, vkeys):
+    if vkeys is not None:
+        try:
+            vkeys.press(vkeys.KEY_BRIGHTNESSUP if up else vkeys.KEY_BRIGHTNESSDOWN)
+            return
+        except OSError:
+            pass
+    # fallback without /dev/uinput access: no on-screen bar
+    subprocess.run(
+        ["brightnessctl", f"--device={TOP_BACKLIGHT}", "-n", "set",
+         BRIGHTNESS_STEP + ("+" if up else "-")],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+
+def watch():
+    fds = {}
+    failed = set()  # nodes that could not be opened: do not retry them every scan
+    last_scan = 0.0
+    last_backlight = 0.0
+    last_bright = 0.0
+    last_key = {}
+    battery_shown = False
+    vkeys = None
+    power = PowerEvents()
+    try:
+        vkeys = VirtualKeys()
+    except OSError:
+        pass  # no /dev/uinput access: F5/F6 fall back to brightnessctl
+    while True:
+        if time.time() - last_scan > 2:
+            last_scan = time.time()
+            present = set(devices())
+            for dev in list(fds):
+                if dev not in present:
+                    os.close(fds.pop(dev))
+            failed &= present
+            new = set()
+            for dev in present - set(fds) - failed:
+                try:
+                    fds[dev] = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
+                    new.add(dev)
+                except OSError:
+                    failed.add(dev)
+            if new:
+                # keyboard attached or reconnected
+                time.sleep(1)
+                handshake()
+                media_keys_mode()
+                send_level(power.level())
+                sync_leds()
+
+        if not fds and battery_shown:
+            call_extension("SetKeyboardBattery", -1)  # keyboard gone: hide it
+            battery_shown = False
+
+        power_fds = power.fds()
+        ready, _, _ = select.select(list(fds.values()) + power_fds, [], [], 1)
+        for fd in ready:
+            if fd in power_fds:
+                if power.read(fd) and fds:
+                    if not power.asleep and power.level():
+                        time.sleep(1)  # just resumed: let the keyboard come back first
+                        handshake()
+                        media_keys_mode()
+                        sync_leds()
+                    send_level(power.level())
+                continue
+            try:
+                data = os.read(fd, 64)
+            except OSError:
+                for dev, f in list(fds.items()):
+                    if f == fd:
+                        os.close(fds.pop(dev))
+                continue
+            if len(data) < 2 or data[0] != REPORT_ID:
+                continue
+            key = data[1]
+            now = time.time()
+            if key == BATTERY:
+                if len(data) > 2 and data[2] <= 100:
+                    call_extension("SetKeyboardBattery", data[2])
+                    battery_shown = True
+                continue
+            if key in (KEY_SWAP, KEY_MICMUTE, KEY_EMOJI, KEY_MYASUS, KEY_SCREENPAD):
+                if now - last_key.get(key, 0) < 0.3:
+                    continue
+                last_key[key] = now
+                if key == KEY_SWAP:
+                    call_extension("SwapScreens")
+                elif key == KEY_MICMUTE and vkeys is not None:
+                    vkeys.press(vkeys.KEY_MICMUTE)
+                elif key == KEY_EMOJI:
+                    launch("gnome-characters")
+                elif key == KEY_MYASUS:
+                    launch("gnome-control-center")
+                elif key == KEY_SCREENPAD:
+                    toggle_bottom_screen()
+                continue
+            if key in (KEY_BRIGHT_DOWN, KEY_BRIGHT_UP):
+                if now - last_bright < 0.05:
+                    continue  # same report delivered twice
+                last_bright = now
+                screen_brightness(key == KEY_BRIGHT_UP, vkeys)
+            elif key == KEY_BACKLIGHT:
+                if now - last_backlight < 0.15:
+                    continue
+                last_backlight = now
+                level = (load_level() + 1) % 4
+                set_level(level)
+                call_extension("ShowKeyboardBacklight", level, 3)
+
+
+def main():
+    arg = sys.argv[1] if len(sys.argv) > 1 else None
+    if arg == "watch":
+        watch()
+        return 0
+
+    current = load_level()
+    if arg is None:
+        level = current
+    elif arg == "up":
+        level = (current + 1) % 4
+    elif arg == "down":
+        level = max(0, current - 1)
+    elif arg in ("0", "1", "2", "3"):
+        level = int(arg)
+    else:
+        print(__doc__, file=sys.stderr)
+        return 2
+
+    sent, errors = set_level(level)
+    if sent:
+        print(f"Keyboard backlight: level {level}")
+        return 0
+    if not errors:
+        print("Keyboard not found on /dev/hidraw*.", file=sys.stderr)
+    else:
+        print("Error:\n  " + "\n  ".join(errors), file=sys.stderr)
+        print("'Permission denied' -> install the udev rules (./install.sh).", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
