@@ -38,10 +38,6 @@ keyboard_is_attached() {
   lsusb | grep -qi "$KBD_USB_ID"
 }
 
-lid_is_closed() {
-  grep -q closed /proc/acpi/button/lid/*/state 2>/dev/null
-}
-
 get_external_monitor() {
   gnome-monitor-config list | grep "Monitor \[" | grep -v -e "eDP-1" -e "eDP-2" \
     | awk -F'[][]' '{print $2}' | sed 's/ //g' | head -n 1
@@ -70,19 +66,27 @@ bottom_off() {
 # Map each touchscreen to its panel. The [vendor, product, serial] part is read
 # from GNOME, so it stays right if night-light-fix.sh changed the top serial.
 map_touch() {
-  local state ts=org.gnome.desktop.peripherals.touchscreen:/org/gnome/desktop/peripherals/touchscreens
+  local state
+  local ts=org.gnome.desktop.peripherals.touchscreen:/org/gnome/desktop/peripherals/touchscreens
+  local tablet=org.gnome.desktop.peripherals.tablet:/org/gnome/desktop/peripherals/tablets
+
   state=$(gdbus call --session --dest org.gnome.Mutter.DisplayConfig \
     --object-path /org/gnome/Mutter/DisplayConfig \
     --method org.gnome.Mutter.DisplayConfig.GetCurrentState 2>/dev/null) || return 1
-  map_one() {  # $1 = touchscreen vendor:product, $2 = connector
+
+  map_one() {  # $1 = settings base, $2 = device VID:PID, $3 = connector
     local id
-    id=$(grep -oE "\('$2', '[^']*', '[^']*', '[^']*'\)" <<< "$state" | head -n 1)
+    id=$(grep -oE "\('$3', '[^']*', '[^']*', '[^']*'\)" <<< "$state" | head -n 1)
     [ -n "$id" ] || return 0
-    gsettings set "$ts/$1/" output \
-      "['$(cut -d"'" -f4 <<< "$id")', '$(cut -d"'" -f6 <<< "$id")', '$(cut -d"'" -f8 <<< "$id")', '$2']"
+
+    gsettings set "$1/$2/" output \
+      "['$(cut -d"'" -f4 <<< "$id")', '$(cut -d"'" -f6 <<< "$id")', '$(cut -d"'" -f8 <<< "$id")']"
   }
-  map_one 04f3:425b eDP-1   # top (ELAN9008)
-  map_one 04f3:425a eDP-2   # bottom (ELAN9009)
+
+  map_one "$ts"     04f3:425b eDP-1
+  map_one "$ts"     04f3:425a eDP-2
+  map_one "$tablet" 04f3:425b eDP-1
+  map_one "$tablet" 04f3:425a eDP-2
 }
 
 watch_displays() {
@@ -92,7 +96,12 @@ watch_displays() {
   # and make the file (read every second) grow forever.
   monitor-sensor --accel > "$sensor_file" 2>&1 &
   local sensor_pid=$!
-  trap 'kill $sensor_pid 2>/dev/null; rm -f "$sensor_file"' EXIT
+  # Keep the light sensor claimed too (output discarded). Otherwise, after a resume
+  # from suspend, GNOME's own claim has to wake the sensor from cold, takes longer
+  # than its 25 s timeout, and automatic brightness stays off until the next login.
+  monitor-sensor --light > /dev/null 2>&1 &
+  local light_pid=$!
+  trap 'kill $sensor_pid $light_pid 2>/dev/null; rm -f "$sensor_file"' EXIT
 
   map_touch
 
@@ -119,9 +128,7 @@ watch_displays() {
     fi
 
     state="$kbd-$ext_mon-$orient-$top_only"
-    # GNOME refuses to turn on a panel while the lid is closed: wait for it to open,
-    # otherwise the change would be marked as done and never applied.
-    if [ "$state" != "$last_state" ] && ! lid_is_closed; then
+    if [ "$state" != "$last_state" ]; then
       echo "state: $state"
       ext_args=()
 
