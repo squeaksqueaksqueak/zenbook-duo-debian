@@ -4,7 +4,7 @@ Scripts and config to make the **ASUS Zenbook Duo 2024 (UX8406MA)** work properl
 **Debian 13 (trixie)** with **GNOME on Wayland**.
 
 <h3>[FORKED]</h3>
-Changed /bin/zenbook-duo-display.sh to adjust for 175% scale, in addition to fixing Stylus and Finger touch inputs to map to the correct screen. See comments and map_screen() function.
+Changed /bin/zenbook-duo-display to adjust for 175% scale, in addition to fixing Stylus and Finger touch inputs to map to the correct screen. See comments and map_screen() function.
 
 *[Versione italiana più sotto.](#in-italiano)*
 
